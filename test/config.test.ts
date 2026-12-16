@@ -3,7 +3,12 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { parseConfig, readConfig, commandDirectory } from "../src/config";
+import {
+	parseConfig,
+	readConfig,
+	commandDirectory,
+	findIssueKey,
+} from "../src/config";
 import { git, Worktrees } from "../src/git";
 import { fixture } from "./fixture";
 
@@ -190,4 +195,31 @@ test("teardown accepts the same commands as setup and rejects malformed entries"
 	]) {
 		assert.throws(() => parseConfig({ teardown }));
 	}
+});
+
+test("issue keys name branches: earliest whole-word match, case-insensitive, in upper case", () => {
+	const key = (text: string, patterns = ["PLAN-\\d+", "PFM-\\d+"]) =>
+		findIssueKey(text, patterns);
+	assert.equal(
+		key("https://linear.app/simbuka/issue/PLAN-1184/nmb-change-check"),
+		"PLAN-1184",
+	);
+	assert.equal(key("look at plan-1184 please"), "PLAN-1184");
+	assert.equal(key("Pfm-12 then PLAN-3"), "PFM-12");
+	assert.equal(key("PLAN-3 then PFM-12"), "PLAN-3");
+	assert.equal(key("xPLAN-12, PLAN-12a, PLAN-"), undefined);
+	assert.equal(key("add a dark mode"), undefined);
+	assert.equal(key("PLAN-1", []), undefined);
+	assert.equal(key("see ABC-9", ["ABC-\\d+"]), "ABC-9");
+
+	assert.deepEqual(parseConfig({ issuePatterns: ["ABC-\\d+"] }), {
+		setup: [],
+		issuePatterns: ["ABC-\\d+"],
+	});
+	assert.deepEqual(parseConfig({ issuePatterns: [] }), {
+		setup: [],
+		issuePatterns: [],
+	});
+	for (const issuePatterns of ["PLAN-\\d+", [""], [3], ["("]])
+		assert.throws(() => parseConfig({ issuePatterns }), /issuePatterns/);
 });

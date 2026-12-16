@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { git, matchesPullRequest, parseWorktrees, Worktrees } from "./git";
-import { readConfig } from "./config";
+import { findIssueKey, readConfig } from "./config";
 import { canonicalPath, expandHome, isWithinDirectory } from "./paths";
 import { GitHubClient } from "./github";
 import { message, PullRequest, Worktree } from "./model";
@@ -50,6 +50,7 @@ export class Worky implements vscode.Disposable {
 	private lastPullRefresh = 0;
 	private refreshTimer?: NodeJS.Timeout;
 	private creating = false;
+	private startingTask = false;
 	private t3?: { key: string; client: T3Client };
 	private readonly citations: Citations;
 	private readonly disposables: vscode.Disposable[] = [];
@@ -168,6 +169,11 @@ export class Worky implements vscode.Disposable {
 		);
 		command("openCurrentInT3", () => this.openCurrentInT3());
 		command("newCurrentT3Thread", () => this.openCurrentInT3(true));
+		command("newT3Task", () => this.newT3Task());
+		// t3code: links belong to the T3 app, not an editor.
+		command("openExternal", (url: string) =>
+			vscode.env.openExternal(vscode.Uri.parse(url)),
+		);
 		command("openCurrentPullRequestOnGitHub", () =>
 			this.openCurrentPullRequestOnGitHub(),
 		);
@@ -1305,6 +1311,74 @@ export class Worky implements vscode.Disposable {
 				"Open a worktree of this repository in this window first.",
 			);
 		await this.openInT3(worktree, newThread);
+	}
+
+	/** Starts a T3 agent in a new worktree without changing this window. */
+	private async newT3Task(): Promise<void> {
+		if (this.startingTask) return;
+		this.startingTask = true;
+		try {
+			const repository = this.requireRepository();
+			const text = await vscode.window.showInputBox({
+				title: "New T3 Task",
+				prompt: "What should the agent do? An issue key or link in the text names the branch; otherwise T3 names it.",
+				placeHolder: "An issue link or key, or a task description",
+				ignoreFocusOut: true,
+			});
+			if (!text?.trim()) return;
+			const project = await readConfig(
+				(await this.currentPath()) ?? repository.mainPath,
+			);
+			const branch = findIssueKey(text, project.issuePatterns ?? []);
+			const target = await vscode.window.withProgress(
+				{
+					location: vscode.ProgressLocation.Notification,
+					title: `Worky: starting ${branch ?? "a task"} in T3`,
+				},
+				async () => {
+					let worktree: Worktree | undefined;
+					if (branch) {
+						worktree = (await repository.list(false)).find(
+							(item) => item.branch === branch,
+						);
+						if (worktree?.prunable)
+							throw new Error(
+								`The worktree for ${branch} is missing: ${worktree.path}`,
+							);
+						if (
+							!worktree &&
+							(await repository.branchExists(branch))
+						)
+							throw new Error(
+								`Branch ${branch} already exists. Create its worktree in Worky, then start the task again.`,
+							);
+					}
+					const target = await this.t3Client().startTask({
+						text,
+						mainPath: repository.mainPath,
+						worktree,
+						branch,
+						baseBranch: repository.config.baseBranch,
+						remote: repository.config.remote,
+					});
+					this.log.appendLine(
+						`T3: started thread ${target.threadId} in ${worktree?.path ?? `a new worktree (${branch ?? "branch named by T3"})`}`,
+					);
+					return { target, existing: Boolean(worktree) };
+				},
+			);
+			this.notifications.show(
+				`Worky: started ${branch ?? "the task"} in T3${target.existing ? " in its existing worktree" : ""}.`,
+				"info",
+				{
+					command: "worky.openExternal",
+					title: "Open Chat",
+					arguments: [target.target.url],
+				},
+			);
+		} finally {
+			this.startingTask = false;
+		}
 	}
 
 	private async retry(worktree: Worktree): Promise<void> {

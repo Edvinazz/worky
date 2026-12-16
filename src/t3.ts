@@ -137,17 +137,16 @@ export function findT3Thread(
 	return listT3Threads(snapshot, worktreePath)[0];
 }
 
-export function t3CreateCommand(
-	snapshot: T3Snapshot,
-	worktree: Worktree,
-	mainPath: string,
-): Record<string, unknown> {
+/** The T3 project for a checkout and the model and mode a new thread uses there. */
+function t3ProjectDefaults(snapshot: T3Snapshot, paths: string[]) {
 	const projects = snapshot.projects.filter((project) => !project.deletedAt);
-	const project =
-		projects.find((project) =>
-			samePath(project.workspaceRoot, worktree.path),
-		) ??
-		projects.find((project) => samePath(project.workspaceRoot, mainPath));
+	let project: T3Project | undefined;
+	for (const candidate of paths) {
+		project = projects.find((project) =>
+			samePath(project.workspaceRoot, candidate),
+		);
+		if (project) break;
+	}
 	if (!project)
 		throw new Error(
 			"Add this repository to T3 Code on this machine first.",
@@ -167,6 +166,22 @@ export function t3CreateCommand(
 		);
 	}
 	return {
+		project,
+		model,
+		runtimeMode: previous?.runtimeMode ?? "approval-required",
+	};
+}
+
+export function t3CreateCommand(
+	snapshot: T3Snapshot,
+	worktree: Worktree,
+	mainPath: string,
+): Record<string, unknown> {
+	const { project, model, runtimeMode } = t3ProjectDefaults(snapshot, [
+		worktree.path,
+		mainPath,
+	]);
+	return {
 		type: "thread.create",
 		commandId: randomUUID(),
 		threadId: randomUUID(),
@@ -175,12 +190,69 @@ export function t3CreateCommand(
 		creationSource: "web",
 		title: worktree.branch ?? path.basename(worktree.path),
 		modelSelection: model,
-		runtimeMode: previous?.runtimeMode ?? "approval-required",
+		runtimeMode,
 		interactionMode: "default",
 		branch: worktree.branch ?? null,
 		worktreePath: samePath(project.workspaceRoot, worktree.path)
 			? null
 			: worktree.path,
+	};
+}
+
+export interface T3TaskRequest {
+	text: string;
+	mainPath: string;
+	/** Start here instead of in a new worktree. */
+	worktree?: Worktree;
+	/** Branch for the new worktree. Without one, T3 names it from the text. */
+	branch?: string;
+	baseBranch: string;
+	remote: string;
+}
+
+/** Input for T3's launchThread: a thread that starts work right away, by default in a new worktree. */
+export function t3LaunchInput(
+	snapshot: T3Snapshot,
+	request: T3TaskRequest,
+): Record<string, unknown> & { threadId: string } {
+	const { project, model, runtimeMode } = t3ProjectDefaults(snapshot, [
+		...(request.worktree ? [request.worktree.path] : []),
+		request.mainPath,
+	]);
+	const firstLine = request.text.trim().split("\n")[0]!.trim();
+	return {
+		commandId: randomUUID(),
+		creationSource: "web",
+		threadId: randomUUID(),
+		projectId: project.id,
+		title:
+			request.branch ??
+			(firstLine.length > 80 ? firstLine.slice(0, 79) + "…" : firstLine),
+		generateTitle: true,
+		modelSelection: model,
+		runtimeMode,
+		interactionMode: "default",
+		workspaceStrategy: request.worktree
+			? samePath(project.workspaceRoot, request.worktree.path)
+				? { type: "root" }
+				: {
+						type: "existing_worktree",
+						worktreePath: request.worktree.path,
+					}
+			: {
+					type: "worktree",
+					// Name the remote: T3 would otherwise pick the base branch's upstream.
+					baseRef: request.remote
+						? `${request.remote}/${request.baseBranch}`
+						: request.baseBranch,
+					startFromOrigin: Boolean(request.remote),
+					...(request.branch ? { branch: request.branch } : {}),
+				},
+		initialMessage: {
+			messageId: randomUUID(),
+			text: request.text,
+			attachments: [],
+		},
 	};
 }
 
@@ -397,7 +469,19 @@ export class T3Client {
 		return { descriptor, snapshot };
 	}
 
-	async dispatch(command: Record<string, unknown>): Promise<void> {
+	dispatch(command: Record<string, unknown>): Promise<void> {
+		return this.request(
+			"orchestration.dispatchCommand",
+			command,
+			"T3 rejected the operation. Check the thread, project model, and provider in T3 Code.",
+		);
+	}
+
+	private async request(
+		tag: string,
+		payload: Record<string, unknown>,
+		rejected: string,
+	): Promise<void> {
 		const descriptor = await this.descriptor();
 		const token = await this.token(descriptor);
 		const { ticket } = await this.http<{ ticket: string }>(
@@ -438,8 +522,8 @@ export class T3Client {
 					JSON.stringify({
 						_tag: "Request",
 						id: "1",
-						tag: "orchestration.dispatchCommand",
-						payload: command,
+						tag,
+						payload,
 						headers: [],
 					}),
 				),
@@ -460,9 +544,7 @@ export class T3Client {
 							finish(
 								value.exit?._tag === "Success"
 									? undefined
-									: new Error(
-											"T3 rejected the operation. Check the thread, project model, and provider in T3 Code.",
-										),
+									: new Error(rejected),
 							);
 						}
 						if (
@@ -602,6 +684,30 @@ export class T3Client {
 			// successful delivery into a retry prompt.
 		}
 		return { target: request.target, delivery };
+	}
+
+	/** Starts an agent on the task without opening anything; T3 prepares the worktree in the background. */
+	async startTask(request: T3TaskRequest): Promise<T3Target> {
+		const { descriptor, snapshot } = await this.snapshot();
+		const input = t3LaunchInput(snapshot, request);
+		const rejected =
+			"T3 could not start the task. Check the project model and provider in T3 Code.";
+		try {
+			await this.request("orchestration.launchThread", input, rejected);
+		} catch (error) {
+			// A retry gets new IDs, so it would start a second agent if this one did start.
+			if (error instanceof Error && error.message === rejected)
+				throw error;
+			throw new Error(
+				"T3 did not confirm the task. Check T3 Code before starting it again.",
+			);
+		}
+		return {
+			threadId: input.threadId,
+			environmentId: descriptor.environmentId,
+			url: t3ThreadUrl(descriptor.environmentId, input.threadId),
+			created: true,
+		};
 	}
 
 	open(

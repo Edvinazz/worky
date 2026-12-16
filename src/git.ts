@@ -448,6 +448,27 @@ export class Worktrees {
 		}
 	}
 
+	/** Whether the branch exists locally or on the remote. */
+	async branchExists(branch: string): Promise<boolean> {
+		await this.validateBranch(branch);
+		if (await this.refExists(`refs/heads/${branch}`)) return true;
+		if (!this.config.remote) return false;
+		return Boolean(
+			(
+				await git(
+					this.config.repositoryPath,
+					[
+						"ls-remote",
+						"--heads",
+						this.config.remote,
+						`refs/heads/${branch}`,
+					],
+					60_000,
+				)
+			).trim(),
+		);
+	}
+
 	private async fetchBranch(branch: string): Promise<void> {
 		await this.validateBranch(branch);
 		await git(

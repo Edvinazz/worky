@@ -71,6 +71,14 @@
 				}
 			}
 		},
+		"issuePatterns": {
+			"type": "array",
+			"description": "Regular expressions for issue keys. New T3 Task names the branch after the first key in the task text, matched case-insensitively as a whole word and written in upper case. Without one, or without issuePatterns, T3 names the branch.",
+			"items": {
+				"type": "string",
+				"minLength": 1
+			}
+		},
 		"pullRequests": {
 			"type": "object",
 			"additionalProperties": false,

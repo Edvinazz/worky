@@ -165,6 +165,12 @@
 				"enablement": "worky.hasCurrentWorktree && !worky.currentWorktreeBusy"
 			},
 			{
+				"command": "worky.newT3Task",
+				"title": "New T3 Task",
+				"category": "Worky",
+				"icon": "$(rocket)"
+			},
+			{
 				"command": "worky.newT3Thread",
 				"title": "New T3 Thread",
 				"category": "Worky",
@@ -300,6 +306,11 @@
 					"command": "worky.goTo",
 					"when": "view == worky.worktrees || view == worky.pullRequests",
 					"group": "navigation@0"
+				},
+				{
+					"command": "worky.newT3Task",
+					"when": "view == worky.worktrees",
+					"group": "navigation@3"
 				},
 				{
 					"command": "worky.create",
@@ -690,6 +701,11 @@
 				"command": "worky.newCurrentT3Thread",
 				"key": "ctrl+shift+y",
 				"when": "(isMac || isLinux) && worky.hasCurrentWorktree && !worky.currentWorktreeBusy"
+			},
+			{
+				"command": "worky.newT3Task",
+				"key": "ctrl+shift+n",
+				"when": "isMac || isLinux"
 			},
 			{
 				"command": "worky.cite",
