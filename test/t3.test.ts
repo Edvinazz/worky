@@ -3,10 +3,14 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { WebSocketServer } from "ws";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import {
 	findT3Thread,
 	listT3Threads,
 	createCitationRequest,
+	resolveT3Cli,
 	T3Client,
 	t3CreateCommand,
 	t3ThreadUrl,
@@ -518,5 +522,30 @@ test("citation destinations list only matching active threads, choose an older t
 		f.commands.length,
 		count,
 		"never silently falls back from an invalid explicit selection",
+	);
+});
+
+test("T3 CLI uses the server's runtime version, then the desktop app's launcher", async (t) => {
+	const base = await fs.mkdtemp(path.join(os.tmpdir(), "worky-t3-"));
+	t.after(() => fs.rm(base, { recursive: true, force: true }));
+	const executable = async (file: string) => {
+		await fs.mkdir(path.dirname(file), { recursive: true });
+		await fs.writeFile(file, "#!/bin/sh\n", { mode: 0o755 });
+	};
+	const config = { serverUrl: "http://127.0.0.1:3773", baseDirectory: base };
+
+	await assert.rejects(resolveT3Cli(config, "1.0.0"), /T3 CLI not found/);
+
+	const desktop = path.join(base, "bin", "t3");
+	await executable(desktop);
+	assert.equal(await resolveT3Cli(config, "1.0.0"), desktop);
+
+	const runtime = path.join(base, "runtime", "versions", "1.0.0", "t3");
+	await executable(runtime);
+	assert.equal(await resolveT3Cli(config, "1.0.0"), runtime);
+
+	assert.equal(
+		await resolveT3Cli({ ...config, cliPath: "/custom/t3" }, "1.0.0"),
+		"/custom/t3",
 	);
 });

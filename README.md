@@ -74,7 +74,7 @@ Teardown commands run one at a time in the worktree, from its own `worky.json`, 
 
 The Worktrees header provides **Open Chat** and **New Thread**.
 
-T3 Code is optional. Run its server on the same machine as the repository and add the project to T3. Keep the T3 desktop app connected to open chat links.
+T3 Code is optional. Run its server on the same machine as the repository and add the project to T3. Keep the T3 desktop app connected to open chat links. Worky finds the `t3` command on its own, both for a server T3 manages as a service and for one the desktop app runs; set `worky.t3.cliPath` only for other setups.
 
 ## Requirements
 

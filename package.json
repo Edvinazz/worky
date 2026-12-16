@@ -654,7 +654,7 @@
 					"type": "string",
 					"default": "",
 					"scope": "machine",
-					"description": "Optional absolute path to the remote t3 executable. Empty uses the installed runtime matching the running server version."
+					"description": "Optional absolute path to the t3 executable. Empty uses the runtime matching the running server version, or else the t3 command the T3 Code desktop app installs in the data directory."
 				},
 				"worky.openInNewWindow": {
 					"type": "boolean",

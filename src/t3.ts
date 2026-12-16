@@ -184,6 +184,40 @@ export function t3CreateCommand(
 	};
 }
 
+/**
+ * Finds a t3 CLI that matches the running server. A service-managed server
+ * runs from runtime/versions/<version>; the desktop app runs its bundled
+ * server and keeps bin/t3 pointing at that bundle's CLI. A t3 on PATH is
+ * never used: it can be an unrelated, older version.
+ */
+export async function resolveT3Cli(
+	config: T3Config,
+	serverVersion: string,
+): Promise<string> {
+	if (config.cliPath) return config.cliPath;
+	const candidates = [
+		path.join(
+			config.baseDirectory,
+			"runtime",
+			"versions",
+			serverVersion,
+			"t3",
+		),
+		path.join(config.baseDirectory, "bin", "t3"),
+	];
+	for (const candidate of candidates) {
+		try {
+			await fs.access(candidate, fs.constants.X_OK);
+			return candidate;
+		} catch {
+			// Try the next install layout.
+		}
+	}
+	throw new Error(
+		"T3 CLI not found. Open T3 Code once, or set worky.t3.cliPath.",
+	);
+}
+
 export class T3Client {
 	readonly origin: string;
 	private access?: {
@@ -261,15 +295,10 @@ export class T3Client {
 					);
 				if (!/^[a-zA-Z0-9._-]+$/.test(descriptor.serverVersion))
 					throw new Error("T3 returned an invalid server version.");
-				const cli =
-					this.config.cliPath ||
-					path.join(
-						this.config.baseDirectory,
-						"runtime",
-						"versions",
-						descriptor.serverVersion,
-						"t3",
-					);
+				const cli = await resolveT3Cli(
+					this.config,
+					descriptor.serverVersion,
+				);
 				try {
 					const result = await execute(
 						cli,
