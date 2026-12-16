@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { git, matchesPullRequest, parseWorktrees, Worktrees } from "./git";
+import { ChangeCounter } from "./change-counts";
 import { findIssueKey, readConfig } from "./config";
 import { canonicalPath, expandHome, isWithinDirectory } from "./paths";
 import { GitHubClient } from "./github";
@@ -51,6 +52,9 @@ export class Worky implements vscode.Disposable {
 	private refreshTimer?: NodeJS.Timeout;
 	private creating = false;
 	private startingTask = false;
+	private rescanStatus = false;
+	private counter?: ChangeCounter;
+	private countsTimer?: ReturnType<typeof setTimeout>;
 	private t3?: { key: string; client: T3Client };
 	private readonly citations: Citations;
 	private readonly disposables: vscode.Disposable[] = [];
@@ -119,7 +123,7 @@ export class Worky implements vscode.Disposable {
 				const root = (
 					await git(directory, ["rev-parse", "--show-toplevel"])
 				).trim();
-				const worktree = (await repository.list(false)).find(
+				const worktree = (await repository.list()).find(
 					(item) => item.path === root,
 				);
 				if (!worktree || worktree.bare || worktree.prunable)
@@ -149,7 +153,11 @@ export class Worky implements vscode.Disposable {
 		);
 		command("editCitation", (row: CitationRow) => citations.edit(row));
 		command("removeCitation", (row: CitationRow) => citations.remove(row));
-		command("refresh", () => this.refresh(true));
+		command("refresh", () => {
+			// Only an explicit refresh recounts every worktree's changes.
+			this.rescanStatus = true;
+			return this.refresh(true);
+		});
 		command("create", () => this.create());
 		command("duplicate", (item?: WorktreeItem) =>
 			this.duplicate(item?.worktree),
@@ -295,6 +303,17 @@ export class Worky implements vscode.Disposable {
 		this.notifications.show(`Worky: ${message(error)}`, "error");
 	}
 
+	/** Shows new change counts, at most twice a second. */
+	private countsChanged(counter: ChangeCounter): void {
+		if (counter !== this.counter || this.countsTimer) return;
+		this.countsTimer = setTimeout(() => {
+			this.countsTimer = undefined;
+			if (counter !== this.counter) return;
+			counter.apply(this.worktreeView.items);
+			this.worktreeView.refresh();
+		}, 500);
+	}
+
 	private changed = (): void => {
 		if (this.refreshTimer) clearTimeout(this.refreshTimer);
 		this.refreshTimer = setTimeout(() => {
@@ -435,11 +454,32 @@ export class Worky implements vscode.Disposable {
 					(line) => this.log.appendLine(line),
 					this.notifications,
 				);
+				this.counter?.dispose();
+				const counter = (this.counter = new ChangeCounter({
+					cacheFile: path.join(
+						this.repository.state.directory,
+						"change-counts.json",
+					),
+					onUpdate: () => this.countsChanged(counter),
+					log: (line) => this.log.appendLine(line),
+				}));
+				this.disposables.push(counter);
 			}
-			this.worktreeView.items = await this.repository.list();
+			const currentPath = await this.currentPath();
+			const rescan = this.rescanStatus;
+			this.rescanStatus = false;
+			const items = await this.repository.list();
+			// Show the list now; counts follow in the background, slowly.
+			this.counter?.apply(items);
+			void this.counter
+				?.schedule(items, { currentPath, rescan })
+				.catch((error) =>
+					this.log.appendLine(`Change counts: ${message(error)}`),
+				);
+			this.worktreeView.items = items;
 			this.worktreeView.baseBranch = this.repository.config.baseBranch;
 			this.worktreeView.error = undefined;
-			this.worktreeView.currentPath = await this.currentPath();
+			this.worktreeView.currentPath = currentPath;
 			this.pullRequestView.worktrees = this.worktreeView.items;
 			if (vscode.window.state.focused) this.recordLastUsed();
 			const folder = this.currentFolder();
@@ -1303,7 +1343,7 @@ export class Worky implements vscode.Disposable {
 
 	private async openCurrentInT3(newThread = false): Promise<void> {
 		const current = await this.currentPath();
-		const worktree = (await this.requireRepository().list(false)).find(
+		const worktree = (await this.requireRepository().list()).find(
 			(item) => item.path === current,
 		);
 		if (!worktree)
@@ -1338,7 +1378,7 @@ export class Worky implements vscode.Disposable {
 				async () => {
 					let worktree: Worktree | undefined;
 					if (branch) {
-						worktree = (await repository.list(false)).find(
+						worktree = (await repository.list()).find(
 							(item) => item.branch === branch,
 						);
 						if (worktree?.prunable)
@@ -1399,6 +1439,7 @@ export class Worky implements vscode.Disposable {
 	dispose(): void {
 		this.pullRequestAbort?.abort();
 		if (this.refreshTimer) clearTimeout(this.refreshTimer);
+		if (this.countsTimer) clearTimeout(this.countsTimer);
 		this.disposables
 			.reverse()
 			.forEach((disposable) => disposable.dispose());

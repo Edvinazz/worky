@@ -208,7 +208,7 @@ test("PR checkout fetches its head and reuses its existing worktree", async (t) 
 		"refs/heads/PLAN-42",
 	);
 	await git(result.worktree.path, ["switch", "-c", "another-task"]);
-	const changed = (await f.service.list(false)).find(
+	const changed = (await f.service.list()).find(
 		(item) => item.path === result.worktree.path,
 	)!;
 	assert.equal(matchesPullRequest(changed, pr), false);
@@ -263,7 +263,7 @@ test("independent deletions overlap, retain branches, and isolate dirty-worktree
 		await fs.readFile(path.join(dirty.path, "tracked.txt"), "utf8"),
 		"keep these edits",
 	);
-	const remaining = await f.service.list(false);
+	const remaining = await f.service.list();
 	assert.ok(!remaining.some((item) => targets.has(item.path)));
 	for (const worktree of [first, second]) {
 		await git(f.repository, [

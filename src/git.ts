@@ -374,7 +374,8 @@ export class Worktrees {
 		return new Worktrees(config, new StateStore(common), list[0].path);
 	}
 
-	async list(details = true): Promise<Worktree[]> {
+	/** Lists worktrees with their Worky state and age. Change counts are a ChangeCounter's job: they read every file. */
+	async list(): Promise<Worktree[]> {
 		const worktrees = parseWorktrees(
 			await git(this.config.repositoryPath, [
 				"worktree",
@@ -383,7 +384,7 @@ export class Worktrees {
 				"-z",
 			]),
 		);
-		return mapLimited(worktrees, 4, async (item) => {
+		return mapLimited(worktrees, 8, async (item) => {
 			try {
 				item.state = await this.state.read(item.path);
 				const birth = (await fs.stat(item.path)).birthtime;
@@ -395,16 +396,6 @@ export class Worktrees {
 				else if (birth.getTime() > 0) {
 					item.createdAt = birth;
 					item.ageIsApproximate = true;
-				}
-				if (details && !item.bare && !item.prunable) {
-					item.changes = countChanges(
-						await git(item.path, [
-							"status",
-							"--porcelain=v1",
-							"-z",
-							"--untracked-files=normal",
-						]),
-					);
 				}
 			} catch (error) {
 				item.statusError = message(error);
@@ -499,7 +490,7 @@ export class Worktrees {
 		await this.validateBranch(branch);
 		return this.state.withLock("repository-mutation", () =>
 			this.state.withLock(sourcePath, async () => {
-				const source = (await this.list(false)).find(
+				const source = (await this.list()).find(
 					(item) => item.path === sourcePath,
 				);
 				if (!source || source.bare || source.prunable)
@@ -815,7 +806,7 @@ export class Worktrees {
 	): Promise<{ worktree: Worktree; created: boolean; notice?: string }> {
 		await this.validateBranch(branch);
 		return this.state.withLock("repository-mutation", async () => {
-			const existing = (await this.list(false)).find((item) =>
+			const existing = (await this.list()).find((item) =>
 				pr ? matchesPullRequest(item, pr) : item.branch === branch,
 			);
 			if (existing) {
@@ -1002,7 +993,7 @@ export class Worktrees {
 					notice = state.setup.error;
 				}
 				await this.state.save(state);
-				const worktree = (await this.list(false)).find(
+				const worktree = (await this.list()).find(
 					(item) => item.path === target,
 				);
 				if (!worktree)
@@ -1026,7 +1017,7 @@ export class Worktrees {
 		// Each removal touches its own checkout and Git worktree metadata. Keep its setup
 		// lock, while allowing independent checkouts to be removed at the same time.
 		await this.state.withLock(worktreePath, async () => {
-			const item = (await this.list(false)).find(
+			const item = (await this.list()).find(
 				(candidate) => candidate.path === worktreePath,
 			);
 			if (!item)
