@@ -223,3 +223,15 @@ test("issue keys name branches: earliest whole-word match, case-insensitive, in 
 	for (const issuePatterns of ["PLAN-\\d+", [""], [3], ["("]])
 		assert.throws(() => parseConfig({ issuePatterns }), /issuePatterns/);
 });
+
+test("reviewTimeHours is a positive number of working hours", () => {
+	assert.deepEqual(parseConfig({ reviewTimeHours: 8 }), {
+		setup: [],
+		reviewTimeHours: 8,
+	});
+	for (const reviewTimeHours of [0, -1, "8", Infinity, 1001])
+		assert.throws(
+			() => parseConfig({ reviewTimeHours }),
+			/reviewTimeHours/,
+		);
+});

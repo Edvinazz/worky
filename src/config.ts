@@ -13,6 +13,7 @@ export interface ProjectConfig {
 	setup: SetupCommand[];
 	teardown?: SetupCommand[];
 	issuePatterns?: string[];
+	reviewTimeHours?: number;
 }
 
 function issueRegExp(pattern: string): RegExp {
@@ -55,6 +56,7 @@ export function parseConfig(value: unknown): ProjectConfig {
 				"setup",
 				"teardown",
 				"issuePatterns",
+				"reviewTimeHours",
 			].includes(key)
 		)
 			throw new Error(`Unknown worky.json field: ${key}.`);
@@ -93,6 +95,19 @@ export function parseConfig(value: unknown): ProjectConfig {
 			}
 			return pattern;
 		});
+	}
+	if (value.reviewTimeHours !== undefined) {
+		const hours = value.reviewTimeHours;
+		if (
+			typeof hours !== "number" ||
+			!Number.isFinite(hours) ||
+			hours <= 0 ||
+			hours > 1000
+		)
+			throw new Error(
+				"reviewTimeHours must be a positive number of working hours.",
+			);
+		config.reviewTimeHours = hours;
 	}
 	return config;
 }

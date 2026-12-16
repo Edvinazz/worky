@@ -13,6 +13,12 @@ import { runTeardown, TeardownError } from "./teardown";
 import { T3Client } from "./t3";
 import { Citations, CitationDestination, CitationRow } from "./citations";
 import { Notifications } from "./notifications";
+import {
+	defaultWorkingHours,
+	parseWorkingHours,
+	ReviewClock,
+	validTimeZone,
+} from "./review-time";
 import { CitationStore } from "./citation-store";
 import { GoToItem, goToItems } from "./go-to";
 import { listRepositories, Repository, repositoryTarget } from "./repositories";
@@ -53,6 +59,7 @@ export class Worky implements vscode.Disposable {
 	private creating = false;
 	private startingTask = false;
 	private rescanStatus = false;
+	private reviewClockError?: string;
 	private counter?: ChangeCounter;
 	private countsTimer?: ReturnType<typeof setTimeout>;
 	private t3?: { key: string; client: T3Client };
@@ -255,8 +262,8 @@ export class Worky implements vscode.Disposable {
 			}),
 			vscode.authentication.onDidChangeSessions((event) => {
 				if (event.provider.id === "github") {
-					this.pullRequestView.items = [];
-					this.updateCurrentWorktreeContext();
+					// Drop a load still running for the previous account.
+					this.resetPullRequests();
 					void this.refreshPullRequests(true).catch((error) =>
 						this.report(error),
 					);
@@ -286,6 +293,16 @@ export class Worky implements vscode.Disposable {
 			watcher.onDidCreate(reload),
 			watcher.onDidDelete(reload),
 		);
+		// Review countdowns change every minute without new data.
+		const countdown = setInterval(() => {
+			if (
+				pulls.visible &&
+				this.pullRequestView.reviewClock &&
+				this.pullRequestView.items.some((pr) => pr.reviewClockStart)
+			)
+				this.pullRequestView.refresh();
+		}, 60_000);
+		this.disposables.push({ dispose: () => clearInterval(countdown) });
 		const timer = setInterval(() => {
 			if (
 				vscode.window.state.focused &&
@@ -301,6 +318,45 @@ export class Worky implements vscode.Disposable {
 
 	private report(error: unknown): void {
 		this.notifications.show(`Worky: ${message(error)}`, "error");
+	}
+
+	/** Review time needs the repository's policy and the user's working hours. */
+	private updateReviewClock(hours: number | undefined): void {
+		let clock: ReviewClock | undefined;
+		let error: string | undefined;
+		if (hours) {
+			const config = vscode.workspace.getConfiguration("worky.reviews");
+			try {
+				const timeZone =
+					config.get<string>("timeZone")?.trim() ||
+					Intl.DateTimeFormat().resolvedOptions().timeZone;
+				if (!validTimeZone(timeZone))
+					throw new Error(
+						`worky.reviews.timeZone “${timeZone}” is not a time zone, such as Europe/Vilnius.`,
+					);
+				clock = {
+					hours,
+					timeZone,
+					schedule: parseWorkingHours(
+						config.get("workingHours") ?? defaultWorkingHours,
+					),
+				};
+			} catch (cause) {
+				error = message(cause);
+			}
+		}
+		if (error && error !== this.reviewClockError)
+			this.notifications.show(
+				`Worky: review time is off. ${error}`,
+				"warning",
+				{
+					command: "workbench.action.openSettings",
+					title: "Open Settings",
+					arguments: ["worky.reviews"],
+				},
+			);
+		this.reviewClockError = error;
+		this.pullRequestView.reviewClock = clock;
 	}
 
 	/** Shows new change counts, at most twice a second. */
@@ -407,6 +463,7 @@ export class Worky implements vscode.Disposable {
 			await this.setPullRequestsEnabled(
 				project.pullRequests?.enabled ?? true,
 			);
+			this.updateReviewClock(project.reviewTimeHours);
 			const mainPath =
 				parseWorktrees(
 					await git(repositoryPath, [
@@ -704,7 +761,7 @@ export class Worky implements vscode.Disposable {
 				session.accessToken,
 				fetch,
 				signal,
-			).list(repository);
+			).list(repository, Boolean(this.pullRequestView.reviewClock));
 			if (signal.aborted) return;
 			this.pullRequestView.items = result.pullRequests;
 			this.pullRequestView.reviewWarning = result.reviewWarning;

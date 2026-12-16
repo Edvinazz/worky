@@ -55,6 +55,11 @@ export interface PullRequest {
 	headSha: string;
 	repository: string;
 	reviewRequested: boolean;
+	/**
+	 * When the review clock started: the latest direct request for your review,
+	 * or marking the PR ready if that came later. Unset for drafts and team requests.
+	 */
+	reviewClockStart?: string;
 }
 
 export interface RepositoryConfig {

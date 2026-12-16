@@ -72,6 +72,37 @@ Add `teardown` commands to clean up before Worky deletes a worktree, such as dro
 
 Teardown commands run one at a time in the worktree, from its own `worky.json`, after Worky has checked that the worktree can be deleted. Their output goes to the Worky log. If one fails, Worky asks whether to delete the worktree anyway.
 
+## Review time
+
+Set your team's review time in `worky.json`, in working hours:
+
+```json
+{
+	"reviewTimeHours": 8
+}
+```
+
+PRs that request your review directly then show the working time left, such as `3h 20m left`, or how late you are, such as `Overdue by 1h 5m`, in front of the title. The clock starts at the latest request for your review, or when the PR is marked ready if that came later, and only counts your working hours. Drafts and team requests don't count down.
+
+Set your working hours and time zone in your user settings on the computer you work from. Remote machines often run in UTC.
+
+```json
+{
+	"worky.reviews.timeZone": "Europe/Vilnius",
+	"worky.reviews.workingHours": {
+		"monday": "09:00-17:00",
+		"tuesday": "09:00-17:00",
+		"wednesday": "09:00-17:00",
+		"thursday": "09:00-17:00",
+		"friday": "09:00-12:00, 13:00-17:00",
+		"saturday": "",
+		"sunday": ""
+	}
+}
+```
+
+Working hours default to 09:00–17:00, Monday to Friday. Public holidays are not skipped.
+
 ## T3 Code
 
 The Worktrees header provides **Open Chat**, **New Thread** and **New T3 Task**.

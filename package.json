@@ -649,6 +649,48 @@
 					"scope": "machine",
 					"description": "Optional Bash executable override for setup terminals. Empty uses the VS Code terminal profile, running setup commands in a Bash child. Bash must be installed."
 				},
+				"worky.reviews.timeZone": {
+					"type": "string",
+					"default": "",
+					"markdownDescription": "Your time zone for review time, such as `Europe/Vilnius` or `Europe/Amsterdam`. Set it in your user settings on the computer you work from: remote machines often run in UTC. Empty uses the time zone of the machine running Worky."
+				},
+				"worky.reviews.workingHours": {
+					"type": "object",
+					"default": {
+						"monday": "09:00-17:00",
+						"tuesday": "09:00-17:00",
+						"wednesday": "09:00-17:00",
+						"thursday": "09:00-17:00",
+						"friday": "09:00-17:00",
+						"saturday": "",
+						"sunday": ""
+					},
+					"additionalProperties": false,
+					"properties": {
+						"monday": {
+							"type": "string"
+						},
+						"tuesday": {
+							"type": "string"
+						},
+						"wednesday": {
+							"type": "string"
+						},
+						"thursday": {
+							"type": "string"
+						},
+						"friday": {
+							"type": "string"
+						},
+						"saturday": {
+							"type": "string"
+						},
+						"sunday": {
+							"type": "string"
+						}
+					},
+					"markdownDescription": "Your working hours each weekday, in `worky.reviews.timeZone`. A repository's `reviewTimeHours` only counts this time. Separate ranges with commas, such as `09:00-12:00, 13:00-17:00`; leave a day empty for a day off."
+				},
 				"worky.t3.serverUrl": {
 					"type": "string",
 					"default": "http://127.0.0.1:3773",
