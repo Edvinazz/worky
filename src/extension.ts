@@ -43,6 +43,9 @@ export class Worky implements vscode.Disposable {
 	private lastPullRefresh = 0;
 	private refreshTimer?: NodeJS.Timeout;
 	private creating = false;
+	// Deletions run one at a time: each can spend minutes removing node_modules, and
+	// parallel ones compete for the disk.
+	private removals: Promise<void> = Promise.resolve();
 	private t3?: { key: string; client: T3Client };
 	private readonly citations: Citations;
 	private readonly disposables: vscode.Disposable[] = [];
@@ -611,6 +614,12 @@ export class Worky implements vscode.Disposable {
 		}
 	}
 
+	private setWorktreeActivity(worktree: Worktree, label: string): void {
+		this.worktreeView.activity.set(worktree.path, { worktree, label });
+		this.worktreeView.refresh();
+		this.pullRequestView.refresh();
+	}
+
 	private async openFolder(
 		worktree: Worktree,
 		newWindow = false,
@@ -922,30 +931,39 @@ export class Worky implements vscode.Disposable {
 
 	private async remove(worktree: Worktree, teardown = true): Promise<void> {
 		let failed: TeardownError | undefined;
-		await this.withWorktreeActivity(worktree, "Deleting…", async () => {
-			await vscode.window.withProgress(
-				{
-					location: vscode.ProgressLocation.Notification,
-					title: `Worky: deleting ${worktree.branch ?? "worktree"}`,
-				},
-				async () => {
-					try {
-						await this.requireRepository().remove(
-							worktree.path,
-							this.worktreeView.currentPath,
-							teardown
-								? (path) =>
-										runTeardown(path, (line) =>
-											this.log.appendLine(line),
-										)
-								: undefined,
-						);
-					} catch (error) {
-						if (!(error instanceof TeardownError)) throw error;
-						failed = error;
-					}
-				},
-			);
+		await this.withWorktreeActivity(worktree, "Queued…", async () => {
+			const previous = this.removals;
+			let done!: () => void;
+			this.removals = new Promise((resolve) => (done = resolve));
+			try {
+				await previous;
+				this.setWorktreeActivity(worktree, "Deleting…");
+				await vscode.window.withProgress(
+					{
+						location: vscode.ProgressLocation.Notification,
+						title: `Worky: deleting ${worktree.branch ?? "worktree"}`,
+					},
+					async () => {
+						try {
+							await this.requireRepository().remove(
+								worktree.path,
+								this.worktreeView.currentPath,
+								teardown
+									? (path) =>
+											runTeardown(path, (line) =>
+												this.log.appendLine(line),
+											)
+									: undefined,
+							);
+						} catch (error) {
+							if (!(error instanceof TeardownError)) throw error;
+							failed = error;
+						}
+					},
+				);
+			} finally {
+				done();
+			}
 			await this.refreshWorktrees(true);
 		});
 		if (!failed) return;

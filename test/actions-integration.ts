@@ -142,15 +142,20 @@ export async function testActions(worky: Worky): Promise<void> {
 				new WorktreeItem(second),
 			),
 		);
-		await waitFor(() => firstCalls === 1 && secondCalls === 1);
-		for (const worktree of [first, second]) {
-			assertBusy(
-				worky.worktreeView
-					.getChildren()
-					.find((row) => row.id === worktree.path)!,
-				"Deleting",
-			);
-		}
+		await waitFor(() => firstCalls === 1);
+		assertBusy(
+			worky.worktreeView
+				.getChildren()
+				.find((row) => row.id === first.path)!,
+			"Deleting",
+		);
+		assert.equal(secondCalls, 0, "deletions run one at a time");
+		assertBusy(
+			worky.worktreeView
+				.getChildren()
+				.find((row) => row.id === second.path)!,
+			"Queued",
+		);
 		assertBusy(
 			worky.pullRequestView
 				.getChildren()
@@ -173,10 +178,11 @@ export async function testActions(worky: Worky): Promise<void> {
 		firstGate.resolve();
 		await operations[0];
 		assert.equal(worky.worktreeView.activity.has(first.path), false);
+		await waitFor(() => secondCalls === 1);
 		assert.equal(
 			worky.worktreeView.activity.has(second.path),
 			true,
-			"other deletion remains independently busy",
+			"the queued deletion starts after the previous one",
 		);
 		assertBusy(
 			worky.worktreeView
