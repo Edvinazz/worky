@@ -3,8 +3,9 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { git, matchesPullRequest, parseWorktrees, Worktrees } from "./git";
-import { readConfig } from "./config";
-import { canonicalPath, isWithinDirectory } from "./paths";
+import { ChangeCounter } from "./change-counts";
+import { findIssueKey, readConfig } from "./config";
+import { canonicalPath, expandHome, isWithinDirectory } from "./paths";
 import { GitHubClient } from "./github";
 import { message, PullRequest, Worktree } from "./model";
 import { SetupManager, TerminalTasks } from "./setup";
@@ -12,37 +13,55 @@ import { runTeardown, TeardownError } from "./teardown";
 import { T3Client } from "./t3";
 import { Citations, CitationDestination, CitationRow } from "./citations";
 import { Notifications } from "./notifications";
+import {
+	defaultWorkingHours,
+	parseWorkingHours,
+	ReviewClock,
+	validTimeZone,
+} from "./review-time";
 import { CitationStore } from "./citation-store";
 import { GoToItem, goToItems } from "./go-to";
+import { listRepositories, Repository, repositoryTarget } from "./repositories";
 import {
 	pullRequestKey,
 	PullRequestItem,
 	PullRequestsView,
+	RepositoriesView,
+	repositoryDescription,
+	RepositoryItem,
 	WorktreeItem,
 	WorktreesView,
 } from "./views";
 
-function expandHome(value: string): string {
-	return value === "~"
-		? os.homedir()
-		: value.startsWith("~/")
-			? path.join(os.homedir(), value.slice(2))
-			: path.resolve(value);
+interface RepositoryPickItem extends vscode.QuickPickItem {
+	repository: Repository;
 }
 
 export class Worky implements vscode.Disposable {
 	readonly worktreeView = new WorktreesView();
 	readonly pullRequestView = new PullRequestsView(this.worktreeView.activity);
+	readonly repositoryView = new RepositoriesView();
+	/** The first refresh, started on activation. */
+	ready: Promise<void> = Promise.resolve();
 	repository?: Worktrees;
 	private setup?: SetupManager;
 	private configKey?: string;
 	private refreshing?: Promise<void>;
 	private refreshingPulls?: Promise<void>;
+	private refreshingRepositories?: Promise<void>;
+	private readonly repositoryTree: vscode.TreeView<
+		RepositoryItem | vscode.TreeItem
+	>;
 	private pullRequestAbort?: AbortController;
 	private pullRequestsEnabled = false;
 	private lastPullRefresh = 0;
 	private refreshTimer?: NodeJS.Timeout;
 	private creating = false;
+	private startingTask = false;
+	private rescanStatus = false;
+	private reviewClockError?: string;
+	private counter?: ChangeCounter;
+	private countsTimer?: ReturnType<typeof setTimeout>;
 	// Deletions run one at a time: each can spend minutes removing node_modules, and
 	// parallel ones compete for the disk.
 	private removals: Promise<void> = Promise.resolve();
@@ -63,15 +82,22 @@ export class Worky implements vscode.Disposable {
 		const pulls = vscode.window.createTreeView("worky.pullRequests", {
 			treeDataProvider: this.pullRequestView,
 		});
+		const repositories = (this.repositoryTree =
+			vscode.window.createTreeView("worky.repositories", {
+				treeDataProvider: this.repositoryView,
+			}));
 		this.trees.push(
 			worktrees,
 			pulls as vscode.TreeView<WorktreeItem | vscode.TreeItem>,
+			repositories as vscode.TreeView<WorktreeItem | vscode.TreeItem>,
 		);
 		this.disposables.push(
 			worktrees,
 			pulls,
+			repositories,
 			this.worktreeView,
 			this.pullRequestView,
+			this.repositoryView,
 			this.log,
 			this.notifications,
 		);
@@ -107,7 +133,7 @@ export class Worky implements vscode.Disposable {
 				const root = (
 					await git(directory, ["rev-parse", "--show-toplevel"])
 				).trim();
-				const worktree = (await repository.list(false)).find(
+				const worktree = (await repository.list()).find(
 					(item) => item.path === root,
 				);
 				if (!worktree || worktree.bare || worktree.prunable)
@@ -137,7 +163,11 @@ export class Worky implements vscode.Disposable {
 		);
 		command("editCitation", (row: CitationRow) => citations.edit(row));
 		command("removeCitation", (row: CitationRow) => citations.remove(row));
-		command("refresh", () => this.refresh(true));
+		command("refresh", () => {
+			// Only an explicit refresh recounts every worktree's changes.
+			this.rescanStatus = true;
+			return this.refresh(true);
+		});
 		command("create", () => this.create());
 		command("duplicate", (item?: WorktreeItem) =>
 			this.duplicate(item?.worktree),
@@ -157,6 +187,11 @@ export class Worky implements vscode.Disposable {
 		);
 		command("openCurrentInT3", () => this.openCurrentInT3());
 		command("newCurrentT3Thread", () => this.openCurrentInT3(true));
+		command("newT3Task", () => this.newT3Task());
+		// t3code: links belong to the T3 app, not an editor.
+		command("openExternal", (url: string) =>
+			vscode.env.openExternal(vscode.Uri.parse(url)),
+		);
 		command("openCurrentPullRequestOnGitHub", () =>
 			this.openCurrentPullRequestOnGitHub(),
 		);
@@ -178,6 +213,22 @@ export class Worky implements vscode.Disposable {
 				return this.openPullRequest(item.pullRequest, false);
 		});
 		command("goTo", () => this.goTo());
+		command("switchRepository", () => this.switchRepository());
+		command("openRepository", (item: RepositoryItem) =>
+			this.openRepository(item.repository),
+		);
+		command("openRepositoryNewWindow", (item: RepositoryItem) =>
+			this.openRepository(item.repository, true),
+		);
+		command("openRepositoryCurrentWindow", (item: RepositoryItem) =>
+			this.openRepository(item.repository, false),
+		);
+		command("openRepositoryMain", (item: RepositoryItem) =>
+			this.openRepository(item.repository, this.openInNewWindow, true),
+		);
+		command("hideRepository", (item: RepositoryItem) =>
+			this.hideRepository(item.repository),
+		);
 		command("openPullRequestOnGitHub", (item: PullRequestItem) => {
 			if (this.pullRequestsEnabled)
 				return this.openPullRequestOnGitHub(item.pullRequest);
@@ -207,13 +258,15 @@ export class Worky implements vscode.Disposable {
 					);
 			}),
 			vscode.window.onDidChangeWindowState((event) => {
-				if (event.focused)
-					void this.refresh().catch((error) => this.report(error));
+				if (!event.focused) return;
+				// Record before the refresh: its worktree status scan can outlast a short visit.
+				this.recordLastUsed();
+				void this.refresh().catch((error) => this.report(error));
 			}),
 			vscode.authentication.onDidChangeSessions((event) => {
 				if (event.provider.id === "github") {
-					this.pullRequestView.items = [];
-					this.updateCurrentWorktreeContext();
+					// Drop a load still running for the previous account.
+					this.resetPullRequests();
 					void this.refreshPullRequests(true).catch((error) =>
 						this.report(error),
 					);
@@ -222,6 +275,12 @@ export class Worky implements vscode.Disposable {
 			pulls.onDidChangeVisibility((event) => {
 				if (event.visible)
 					void this.refreshPullRequests().catch((error) =>
+						this.report(error),
+					);
+			}),
+			repositories.onDidChangeVisibility((event) => {
+				if (event.visible)
+					void this.refreshRepositories().catch((error) =>
 						this.report(error),
 					);
 			}),
@@ -237,6 +296,16 @@ export class Worky implements vscode.Disposable {
 			watcher.onDidCreate(reload),
 			watcher.onDidDelete(reload),
 		);
+		// Review countdowns change every minute without new data.
+		const countdown = setInterval(() => {
+			if (
+				pulls.visible &&
+				this.pullRequestView.reviewClock &&
+				this.pullRequestView.items.some((pr) => pr.reviewClockStart)
+			)
+				this.pullRequestView.refresh();
+		}, 60_000);
+		this.disposables.push({ dispose: () => clearInterval(countdown) });
 		const timer = setInterval(() => {
 			if (
 				vscode.window.state.focused &&
@@ -254,6 +323,56 @@ export class Worky implements vscode.Disposable {
 		this.notifications.show(`Worky: ${message(error)}`, "error");
 	}
 
+	/** Review time needs the repository's policy and the user's working hours. */
+	private updateReviewClock(hours: number | undefined): void {
+		let clock: ReviewClock | undefined;
+		let error: string | undefined;
+		if (hours) {
+			const config = vscode.workspace.getConfiguration("worky.reviews");
+			try {
+				const timeZone =
+					config.get<string>("timeZone")?.trim() ||
+					Intl.DateTimeFormat().resolvedOptions().timeZone;
+				if (!validTimeZone(timeZone))
+					throw new Error(
+						`worky.reviews.timeZone “${timeZone}” is not a time zone, such as Europe/Vilnius.`,
+					);
+				clock = {
+					hours,
+					timeZone,
+					schedule: parseWorkingHours(
+						config.get("workingHours") ?? defaultWorkingHours,
+					),
+				};
+			} catch (cause) {
+				error = message(cause);
+			}
+		}
+		if (error && error !== this.reviewClockError)
+			this.notifications.show(
+				`Worky: review time is off. ${error}`,
+				"warning",
+				{
+					command: "workbench.action.openSettings",
+					title: "Open Settings",
+					arguments: ["worky.reviews"],
+				},
+			);
+		this.reviewClockError = error;
+		this.pullRequestView.reviewClock = clock;
+	}
+
+	/** Shows new change counts, at most twice a second. */
+	private countsChanged(counter: ChangeCounter): void {
+		if (counter !== this.counter || this.countsTimer) return;
+		this.countsTimer = setTimeout(() => {
+			this.countsTimer = undefined;
+			if (counter !== this.counter) return;
+			counter.apply(this.worktreeView.items);
+			this.worktreeView.refresh();
+		}, 500);
+	}
+
 	private changed = (): void => {
 		if (this.refreshTimer) clearTimeout(this.refreshTimer);
 		this.refreshTimer = setTimeout(() => {
@@ -263,7 +382,50 @@ export class Worky implements vscode.Disposable {
 
 	async refresh(forcePulls = false): Promise<void> {
 		await this.refreshWorktrees(forcePulls);
-		await this.refreshPullRequests(forcePulls);
+		await Promise.all([
+			this.refreshPullRequests(forcePulls),
+			this.refreshRepositories(forcePulls),
+		]);
+	}
+
+	/** Lists repositories only while their view is shown, unless `evenIfHidden` (the picker). */
+	async refreshRepositories(
+		afterChange = false,
+		evenIfHidden = false,
+	): Promise<void> {
+		if (!evenIfHidden && !this.repositoryTree.visible) return;
+		if (this.refreshingRepositories) {
+			await this.refreshingRepositories;
+			if (!afterChange) return;
+			// The listing in flight may predate the settings change.
+			return this.refreshRepositories(false, evenIfHidden);
+		}
+		this.refreshingRepositories = Promise.resolve(
+			vscode.window.withProgress(
+				{ location: { viewId: "worky.repositories" } },
+				() => this.loadRepositories(),
+			),
+		).finally(() => {
+			this.refreshingRepositories = undefined;
+		});
+		return this.refreshingRepositories;
+	}
+
+	private async loadRepositories(): Promise<void> {
+		const config = vscode.workspace.getConfiguration("worky");
+		try {
+			this.repositoryView.items = await listRepositories(
+				config.get<string[]>("repositoryDirectories", ["~"]),
+				config.get<string[]>("hiddenRepositories", []),
+			);
+			this.repositoryView.currentPath = this.repository
+				? await canonicalPath(this.repository.mainPath)
+				: undefined;
+		} catch (error) {
+			this.repositoryView.items ??= [];
+			this.log.appendLine(`Repositories: ${message(error)}`);
+		}
+		this.repositoryView.refresh();
 	}
 
 	async refreshWorktrees(afterMutation = false): Promise<void> {
@@ -304,6 +466,7 @@ export class Worky implements vscode.Disposable {
 			await this.setPullRequestsEnabled(
 				project.pullRequests?.enabled ?? true,
 			);
+			this.updateReviewClock(project.reviewTimeHours);
 			const mainPath =
 				parseWorktrees(
 					await git(repositoryPath, [
@@ -351,12 +514,34 @@ export class Worky implements vscode.Disposable {
 					(line) => this.log.appendLine(line),
 					this.notifications,
 				);
+				this.counter?.dispose();
+				const counter = (this.counter = new ChangeCounter({
+					cacheFile: path.join(
+						this.repository.state.directory,
+						"change-counts.json",
+					),
+					onUpdate: () => this.countsChanged(counter),
+					log: (line) => this.log.appendLine(line),
+				}));
+				this.disposables.push(counter);
 			}
-			this.worktreeView.items = await this.repository.list();
+			const currentPath = await this.currentPath();
+			const rescan = this.rescanStatus;
+			this.rescanStatus = false;
+			const items = await this.repository.list();
+			// Show the list now; counts follow in the background, slowly.
+			this.counter?.apply(items);
+			void this.counter
+				?.schedule(items, { currentPath, rescan })
+				.catch((error) =>
+					this.log.appendLine(`Change counts: ${message(error)}`),
+				);
+			this.worktreeView.items = items;
 			this.worktreeView.baseBranch = this.repository.config.baseBranch;
 			this.worktreeView.error = undefined;
-			this.worktreeView.currentPath = await this.currentPath();
+			this.worktreeView.currentPath = currentPath;
 			this.pullRequestView.worktrees = this.worktreeView.items;
+			if (vscode.window.state.focused) this.recordLastUsed();
 			const folder = this.currentFolder();
 			if (folder && this.worktreeView.currentPath) {
 				// Run only persisted, unfinished setup initiated by Worky. External worktrees have no marker.
@@ -377,6 +562,25 @@ export class Worky implements vscode.Disposable {
 		this.pullRequestView.refresh();
 		this.updateCurrentWorktreeContext();
 		await this.citations.refresh();
+	}
+
+	/** The last focused worktree is where switching to this repository goes. */
+	private recordLastUsed(): void {
+		const repository = this.repository;
+		void this.currentPath()
+			.then((current) => {
+				if (
+					repository &&
+					current &&
+					this.worktreeView.items.some(
+						(item) => item.path === current,
+					)
+				)
+					return repository.state.setLastUsed(current);
+			})
+			.catch((error) =>
+				this.log.appendLine(`Last used worktree: ${message(error)}`),
+			);
 	}
 
 	private currentFolder(): vscode.WorkspaceFolder | undefined {
@@ -560,7 +764,7 @@ export class Worky implements vscode.Disposable {
 				session.accessToken,
 				fetch,
 				signal,
-			).list(repository);
+			).list(repository, Boolean(this.pullRequestView.reviewClock));
 			if (signal.aborted) return;
 			this.pullRequestView.items = result.pullRequests;
 			this.pullRequestView.reviewWarning = result.reviewWarning;
@@ -822,7 +1026,8 @@ export class Worky implements vscode.Disposable {
 	}
 
 	private goTo(): void {
-		this.requireRepository();
+		// Open at once while the repository is still loading; only a known failure stops it.
+		if (this.worktreeView.error) this.requireRepository();
 		const picker = vscode.window.createQuickPick<GoToItem>();
 		picker.title = "Go to Worktree or Pull Request";
 		picker.placeholder = "Search by branch, PR number, or title";
@@ -846,11 +1051,28 @@ export class Worky implements vscode.Disposable {
 			label: "$(add) Create New Worktree…",
 			alwaysShow: true,
 		};
+		const loadingWorktrees: GoToItem = {
+			label: "$(loading~spin) Loading worktrees…",
+			alwaysShow: true,
+		};
+		const loadingPullRequests: GoToItem = {
+			label: "$(loading~spin) Loading pull requests…",
+			alwaysShow: true,
+		};
 		let open = true;
 		let searching = false;
+		let loading = true;
+		let showsLoading = false;
 		const update = () => {
 			if (!open) return;
 			searching = Boolean(picker.value);
+			const worktreesPending =
+				!this.repository && !this.worktreeView.error;
+			const pullRequestsPending =
+				loading &&
+				this.pullRequestsEnabled &&
+				!this.pullRequestView.items.length;
+			showsLoading = worktreesPending || pullRequestsPending;
 			const { worktrees, pullRequests } = goToItems(
 				this.worktreeView.items,
 				this.pullRequestsEnabled ? this.pullRequestView.items : [],
@@ -862,23 +1084,30 @@ export class Worky implements vscode.Disposable {
 					? [windowButton, gitHubButton]
 					: [windowButton],
 			});
+			// Creating needs the repository, so offer it once loaded.
+			const create = worktreesPending ? [] : [createItem];
 			picker.items = [
-				...(searching ? [] : [createItem]),
+				...(searching ? [] : create),
 				{
 					label: "Worktrees",
 					kind: vscode.QuickPickItemKind.Separator,
 				},
-				...worktrees.map(withButtons),
-				...(pullRequests.length
+				...(worktreesPending
+					? [loadingWorktrees]
+					: worktrees.map(withButtons)),
+				...(pullRequests.length || pullRequestsPending
 					? [
 							{
 								label: "Pull Requests",
 								kind: vscode.QuickPickItemKind.Separator,
 							},
 							...pullRequests.map(withButtons),
+							...(pullRequestsPending
+								? [loadingPullRequests]
+								: []),
 						]
 					: []),
-				...(searching
+				...(searching && create.length
 					? [
 							{
 								label: "",
@@ -890,6 +1119,8 @@ export class Worky implements vscode.Disposable {
 			];
 		};
 		const go = (item: GoToItem, window = newWindow) => {
+			if (item === loadingWorktrees || item === loadingPullRequests)
+				return;
 			picker.hide();
 			const action =
 				item === createItem
@@ -912,8 +1143,19 @@ export class Worky implements vscode.Disposable {
 		picker.onDidChangeValue(() => {
 			if (Boolean(picker.value) !== searching) update();
 		});
+		// Fill loading rows as soon as each part arrives; afterwards keep the
+		// list stable so later refreshes don't move the selection.
+		const listeners = [
+			this.worktreeView.onDidChangeTreeData(() => {
+				if (showsLoading) update();
+			}),
+			this.pullRequestView.onDidChangeTreeData(() => {
+				if (showsLoading) update();
+			}),
+		];
 		picker.onDidHide(() => {
 			open = false;
+			listeners.forEach((listener) => listener.dispose());
 			picker.dispose();
 		});
 		update();
@@ -924,6 +1166,127 @@ export class Worky implements vscode.Disposable {
 			.catch((error) => this.log.appendLine(message(error)))
 			.finally(() => {
 				if (!open) return;
+				loading = false;
+				picker.busy = false;
+				if (this.worktreeView.error) {
+					picker.hide();
+					this.report(new Error(this.worktreeView.error));
+				} else update();
+			});
+	}
+
+	private async openRepository(
+		repository: Repository,
+		newWindow = this.openInNewWindow,
+		main = false,
+	): Promise<void> {
+		if (this.repositoryView.activity.has(repository.path)) return;
+		this.repositoryView.activity.set(repository.path, "Opening…");
+		this.repositoryView.refresh();
+		try {
+			// Resolve again: another window may have used a different worktree since the listing.
+			await this.openFolder(
+				await repositoryTarget(repository.path, main),
+				newWindow,
+			);
+		} finally {
+			this.repositoryView.activity.delete(repository.path);
+			this.repositoryView.refresh();
+		}
+	}
+
+	private async hideRepository(repository: Repository): Promise<void> {
+		const config = vscode.workspace.getConfiguration("worky");
+		// A name hides every repository called that; use the path when names collide.
+		const ambiguous = this.repositoryView.items?.some(
+			(item) =>
+				item.path !== repository.path && item.name === repository.name,
+		);
+		await config.update(
+			"hiddenRepositories",
+			[
+				...config.get<string[]>("hiddenRepositories", []),
+				ambiguous ? repository.path : repository.name,
+			],
+			vscode.ConfigurationTarget.Global,
+		);
+	}
+
+	private switchRepository(): void {
+		const picker = vscode.window.createQuickPick<RepositoryPickItem>();
+		picker.title = "Switch Repository";
+		picker.placeholder = "Search repositories";
+		picker.matchOnDescription = true;
+		const newWindow = this.openInNewWindow;
+		const windowButton: vscode.QuickInputButton = {
+			iconPath: new vscode.ThemeIcon(
+				newWindow ? "go-to-file" : "empty-window",
+			),
+			tooltip: newWindow
+				? "Open in Current Window"
+				: "Open in New Window",
+		};
+		const mainButton: vscode.QuickInputButton = {
+			iconPath: new vscode.ThemeIcon("repo"),
+			tooltip: "Open Main Checkout",
+		};
+		const loadingItem = {
+			label: "$(loading~spin) Loading repositories…",
+			alwaysShow: true,
+		} as RepositoryPickItem;
+		let open = true;
+		let loading = true;
+		const update = () => {
+			if (!open) return;
+			const items = this.repositoryView.items ?? [];
+			if (loading && !items.length) {
+				picker.items = [loadingItem];
+				return;
+			}
+			picker.items = items.map((repository) => {
+				const current =
+					repository.path === this.repositoryView.currentPath;
+				return {
+					label: `$(${current ? "check" : "repo"}) ${repository.name}`,
+					description: repositoryDescription(repository, current),
+					repository,
+					buttons:
+						repository.target && !repository.target.main
+							? [windowButton, mainButton]
+							: [windowButton],
+				};
+			});
+		};
+		const go = (
+			repository: Repository,
+			window = newWindow,
+			main = false,
+		) => {
+			picker.hide();
+			void this.openRepository(repository, window, main).catch((error) =>
+				this.report(error),
+			);
+		};
+		picker.onDidAccept(() => {
+			const item = picker.selectedItems[0];
+			if (item && item !== loadingItem) go(item.repository);
+		});
+		picker.onDidTriggerItemButton(({ item, button }) => {
+			if (button === windowButton) go(item.repository, !newWindow);
+			else go(item.repository, newWindow, true);
+		});
+		picker.onDidHide(() => {
+			open = false;
+			picker.dispose();
+		});
+		update();
+		picker.show();
+		picker.busy = true;
+		void this.refreshRepositories(false, true)
+			.catch((error) => this.log.appendLine(message(error)))
+			.finally(() => {
+				if (!open) return;
+				loading = false;
 				picker.busy = false;
 				update();
 			});
@@ -931,6 +1294,8 @@ export class Worky implements vscode.Disposable {
 
 	private async remove(worktree: Worktree, teardown = true): Promise<void> {
 		let failed: TeardownError | undefined;
+		// Keep the repository this was clicked in, in case another is chosen while queued.
+		const repository = this.requireRepository();
 		await this.withWorktreeActivity(worktree, "Queued…", async () => {
 			const previous = this.removals;
 			let done!: () => void;
@@ -945,7 +1310,7 @@ export class Worky implements vscode.Disposable {
 					},
 					async () => {
 						try {
-							await this.requireRepository().remove(
+							await repository.remove(
 								worktree.path,
 								this.worktreeView.currentPath,
 								teardown
@@ -1055,7 +1420,7 @@ export class Worky implements vscode.Disposable {
 
 	private async openCurrentInT3(newThread = false): Promise<void> {
 		const current = await this.currentPath();
-		const worktree = (await this.requireRepository().list(false)).find(
+		const worktree = (await this.requireRepository().list()).find(
 			(item) => item.path === current,
 		);
 		if (!worktree)
@@ -1063,6 +1428,74 @@ export class Worky implements vscode.Disposable {
 				"Open a worktree of this repository in this window first.",
 			);
 		await this.openInT3(worktree, newThread);
+	}
+
+	/** Starts a T3 agent in a new worktree without changing this window. */
+	private async newT3Task(): Promise<void> {
+		if (this.startingTask) return;
+		this.startingTask = true;
+		try {
+			const repository = this.requireRepository();
+			const text = await vscode.window.showInputBox({
+				title: "New T3 Task",
+				prompt: "What should the agent do? An issue key or link in the text names the branch; otherwise T3 names it.",
+				placeHolder: "An issue link or key, or a task description",
+				ignoreFocusOut: true,
+			});
+			if (!text?.trim()) return;
+			const project = await readConfig(
+				(await this.currentPath()) ?? repository.mainPath,
+			);
+			const branch = findIssueKey(text, project.issuePatterns ?? []);
+			const target = await vscode.window.withProgress(
+				{
+					location: vscode.ProgressLocation.Notification,
+					title: `Worky: starting ${branch ?? "a task"} in T3`,
+				},
+				async () => {
+					let worktree: Worktree | undefined;
+					if (branch) {
+						worktree = (await repository.list()).find(
+							(item) => item.branch === branch,
+						);
+						if (worktree?.prunable)
+							throw new Error(
+								`The worktree for ${branch} is missing: ${worktree.path}`,
+							);
+						if (
+							!worktree &&
+							(await repository.branchExists(branch))
+						)
+							throw new Error(
+								`Branch ${branch} already exists. Create its worktree in Worky, then start the task again.`,
+							);
+					}
+					const target = await this.t3Client().startTask({
+						text,
+						mainPath: repository.mainPath,
+						worktree,
+						branch,
+						baseBranch: repository.config.baseBranch,
+						remote: repository.config.remote,
+					});
+					this.log.appendLine(
+						`T3: started thread ${target.threadId} in ${worktree?.path ?? `a new worktree (${branch ?? "branch named by T3"})`}`,
+					);
+					return { target, existing: Boolean(worktree) };
+				},
+			);
+			this.notifications.show(
+				`Worky: started ${branch ?? "the task"} in T3${target.existing ? " in its existing worktree" : ""}.`,
+				"info",
+				{
+					command: "worky.openExternal",
+					title: "Open Chat",
+					arguments: [target.target.url],
+				},
+			);
+		} finally {
+			this.startingTask = false;
+		}
 	}
 
 	private async retry(worktree: Worktree): Promise<void> {
@@ -1083,6 +1516,7 @@ export class Worky implements vscode.Disposable {
 	dispose(): void {
 		this.pullRequestAbort?.abort();
 		if (this.refreshTimer) clearTimeout(this.refreshTimer);
+		if (this.countsTimer) clearTimeout(this.countsTimer);
 		this.disposables
 			.reverse()
 			.forEach((disposable) => disposable.dispose());
@@ -1094,6 +1528,11 @@ export async function activate(
 ): Promise<Worky> {
 	const worky = new Worky();
 	context.subscriptions.push(worky);
-	await worky.refresh();
+	// Don't await: VS Code holds Worky's commands until activation finishes, and the
+	// first refresh includes GitHub. Pickers show loading rows meanwhile.
+	worky.ready = worky.refresh();
+	worky.ready.catch((error) =>
+		vscode.window.showErrorMessage(`Worky: ${message(error)}`),
+	);
 	return worky;
 }

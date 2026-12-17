@@ -3,10 +3,14 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { WebSocketServer } from "ws";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import {
 	findT3Thread,
 	listT3Threads,
 	createCitationRequest,
+	resolveT3Cli,
 	T3Client,
 	t3CreateCommand,
 	t3ThreadUrl,
@@ -170,6 +174,7 @@ async function serverFixture(
 	} = {},
 ) {
 	const commands: Record<string, unknown>[] = [];
+	const tags: string[] = [];
 	const receipts = new Set<string>();
 	const runs: { userMessageId: string; status: string }[] = [];
 	let dropped = false;
@@ -218,7 +223,13 @@ async function serverFixture(
 		socket.on("message", (raw) => {
 			const message = JSON.parse(raw.toString());
 			assert.equal(message._tag, "Request");
-			assert.equal(message.tag, "orchestration.dispatchCommand");
+			assert.ok(
+				[
+					"orchestration.dispatchCommand",
+					"orchestration.launchThread",
+				].includes(message.tag),
+			);
+			tags.push(message.tag);
 			commands.push(message.payload);
 			if (options.fail) {
 				socket.close();
@@ -293,6 +304,7 @@ async function serverFixture(
 	return {
 		client,
 		commands,
+		tags,
 		runs,
 		issued: () => issued,
 		close: async () => {
@@ -519,4 +531,74 @@ test("citation destinations list only matching active threads, choose an older t
 		count,
 		"never silently falls back from an invalid explicit selection",
 	);
+});
+
+test("T3 CLI uses the server's runtime version, then the desktop app's launcher", async (t) => {
+	const base = await fs.mkdtemp(path.join(os.tmpdir(), "worky-t3-"));
+	t.after(() => fs.rm(base, { recursive: true, force: true }));
+	const executable = async (file: string) => {
+		await fs.mkdir(path.dirname(file), { recursive: true });
+		await fs.writeFile(file, "#!/bin/sh\n", { mode: 0o755 });
+	};
+	const config = { serverUrl: "http://127.0.0.1:3773", baseDirectory: base };
+
+	await assert.rejects(resolveT3Cli(config, "1.0.0"), /T3 CLI not found/);
+
+	const desktop = path.join(base, "bin", "t3");
+	await executable(desktop);
+	assert.equal(await resolveT3Cli(config, "1.0.0"), desktop);
+
+	const runtime = path.join(base, "runtime", "versions", "1.0.0", "t3");
+	await executable(runtime);
+	assert.equal(await resolveT3Cli(config, "1.0.0"), runtime);
+
+	assert.equal(
+		await resolveT3Cli({ ...config, cliPath: "/custom/t3" }, "1.0.0"),
+		"/custom/t3",
+	);
+});
+
+test("a T3 task starts in a new worktree named after the issue key, or lets T3 name it", async (t) => {
+	const f = await serverFixture(snapshot([thread("old")]));
+	t.after(f.close);
+	const task = {
+		text: "https://linear.app/team/issue/PLAN-7/fix-checks\nfix it",
+		mainPath: "/repo/main",
+		baseBranch: "development",
+		remote: "origin",
+	};
+	const named = await f.client.startTask({ ...task, branch: "PLAN-7" });
+	assert.deepEqual(f.tags, ["orchestration.launchThread"]);
+	const input = f.commands[0]!;
+	assert.equal(input.threadId, named.threadId);
+	assert.equal(named.url, t3ThreadUrl("remote", named.threadId));
+	assert.equal(input.projectId, "apps");
+	assert.equal(input.title, "PLAN-7");
+	assert.equal(input.generateTitle, true);
+	assert.deepEqual(input.modelSelection, model);
+	assert.deepEqual(input.workspaceStrategy, {
+		type: "worktree",
+		baseRef: "origin/development",
+		startFromOrigin: true,
+		branch: "PLAN-7",
+	});
+	assert.deepEqual(input.initialMessage, {
+		messageId: (input.initialMessage as { messageId: string }).messageId,
+		text: task.text,
+		attachments: [],
+	});
+
+	await f.client.startTask({ ...task, text: "add a dark mode", remote: "" });
+	assert.equal(f.commands[1]!.title, "add a dark mode");
+	assert.deepEqual(f.commands[1]!.workspaceStrategy, {
+		type: "worktree",
+		baseRef: "development",
+		startFromOrigin: false,
+	});
+
+	await f.client.startTask({ ...task, branch: "PLAN-1", worktree });
+	assert.deepEqual(f.commands[2]!.workspaceStrategy, {
+		type: "existing_worktree",
+		worktreePath: worktree.path,
+	});
 });

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { GitHubClient } from "../src/github";
+import { GitHubClient, reviewClockStart } from "../src/github";
 
 const pr = (number: number) => ({
 	number,
@@ -117,4 +117,97 @@ test("cancelling review lookup is not converted to a successful partial result",
 		),
 		{ name: "AbortError" },
 	);
+});
+
+test("the review clock starts at the latest direct request for you, or when the PR is marked ready", () => {
+	const events = [
+		{
+			event: "review_requested",
+			created_at: "2026-12-14T15:01:10Z",
+			requested_reviewer: { login: "Me" },
+		},
+		{
+			event: "review_requested",
+			created_at: "2026-12-15T09:00:00Z",
+			requested_reviewer: { login: "someone" },
+		},
+		{
+			event: "review_requested",
+			created_at: "2026-12-16T09:13:50Z",
+			requested_reviewer: { login: "me" },
+		},
+		{ event: "review_requested", created_at: "2026-12-16T11:00:00Z" },
+	];
+	assert.equal(reviewClockStart(events, "me"), "2026-12-16T09:13:50Z");
+	assert.equal(
+		reviewClockStart(
+			[
+				...events,
+				{
+					event: "ready_for_review",
+					created_at: "2026-12-16T10:00:00Z",
+				},
+			],
+			"me",
+		),
+		"2026-12-16T10:00:00Z",
+	);
+	assert.equal(reviewClockStart(events, "nobody"), undefined);
+});
+
+test("review clocks are read only for non-draft PRs that request you directly, and cached", async () => {
+	const timelines: string[] = [];
+	let updated = "2026-12-16T09:00:00Z";
+	const request: typeof fetch = async (input) => {
+		const url = String(input);
+		if (url.endsWith("/user")) return Response.json({ login: "me" });
+		if (url.includes("/search/issues"))
+			return Response.json({
+				items: [{ number: 1 }, { number: 3 }],
+				total_count: 2,
+				incomplete_results: false,
+			});
+		if (url.includes("/timeline")) {
+			timelines.push(url);
+			return Response.json([
+				{
+					event: "review_requested",
+					created_at: updated,
+					requested_reviewer: { login: "me" },
+				},
+			]);
+		}
+		return Response.json([
+			{
+				...pr(1),
+				requested_reviewers: [{ login: "me" }],
+				updated_at: updated,
+			},
+			{
+				...pr(2),
+				requested_reviewers: [{ login: "me" }],
+				updated_at: updated,
+			},
+			{ ...pr(3), requested_reviewers: [], updated_at: updated },
+		]);
+	};
+	const client = new GitHubClient("token", request);
+	await client.list("example/cached");
+	assert.equal(timelines.length, 0, "no timelines without a review policy");
+	const first = await client.list("example/cached", true);
+	assert.deepEqual(
+		first.pullRequests.map((item) => item.reviewClockStart),
+		[updated, undefined, undefined],
+	);
+	assert.equal(timelines.length, 1);
+	assert.ok(timelines[0]!.includes("/issues/1/timeline"));
+	await client.list("example/cached", true);
+	assert.equal(timelines.length, 1, "unchanged PRs reuse their clock");
+	updated = "2026-12-16T10:00:00Z";
+	assert.equal(
+		(await client.list("example/cached", true)).pullRequests[0]
+			?.reviewClockStart,
+		updated,
+	);
+	assert.equal(timelines.length, 2);
 });

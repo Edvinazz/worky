@@ -71,6 +71,20 @@
 				}
 			}
 		},
+		"issuePatterns": {
+			"type": "array",
+			"description": "Regular expressions for issue keys. New T3 Task names the branch after the first key in the task text, matched case-insensitively as a whole word and written in upper case. Without one, or without issuePatterns, T3 names the branch.",
+			"items": {
+				"type": "string",
+				"minLength": 1
+			}
+		},
+		"reviewTimeHours": {
+			"type": "number",
+			"exclusiveMinimum": 0,
+			"maximum": 1000,
+			"description": "Working hours a reviewer has to submit a review. The PR list counts down from the latest direct request for your review, or from marking the PR ready, within your worky.reviews.workingHours. Omit to hide review time."
+		},
 		"pullRequests": {
 			"type": "object",
 			"additionalProperties": false,

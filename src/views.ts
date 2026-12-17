@@ -1,6 +1,8 @@
 import * as vscode from "vscode";
+import { ReviewClock, reviewStatus } from "./review-time";
 import { matchesPullRequest } from "./git";
 import { compareWorktrees, PullRequest, Worktree } from "./model";
+import type { Repository } from "./repositories";
 
 export function ageLabel(date?: Date): string {
 	if (!date || !Number.isFinite(date.getTime())) return "age unknown";
@@ -151,8 +153,22 @@ export class PullRequestItem extends vscode.TreeItem {
 		worktrees: Worktree[],
 		activity?: string,
 		currentPath?: string,
+		clock?: ReviewClock,
 	) {
-		super(`#${pullRequest.number} ${pullRequest.title}`);
+		const review =
+			clock && pullRequest.reviewClockStart
+				? reviewStatus(
+						Date.parse(pullRequest.reviewClockStart),
+						Date.now(),
+						clock,
+					)
+				: undefined;
+		// The time left leads, so the most urgent review reads first.
+		super(
+			review
+				? `${review.label} · ${pullRequest.title}`
+				: pullRequest.title,
+		);
 		this.id = pullRequestKey(pullRequest);
 		const existing = worktrees.find((item) =>
 			matchesPullRequest(item, pullRequest),
@@ -164,10 +180,11 @@ export class PullRequestItem extends vscode.TreeItem {
 		);
 		this.description = [
 			activity,
-			pullRequest.reviewRequested ? "Your review requested" : undefined,
+			!review && pullRequest.reviewRequested
+				? "Your review requested"
+				: undefined,
 			current ? "Current" : existing ? "Checked out" : undefined,
 			pullRequest.draft ? "Draft" : undefined,
-			pullRequest.author,
 		]
 			.filter(Boolean)
 			.join(" · ");
@@ -180,9 +197,13 @@ export class PullRequestItem extends vscode.TreeItem {
 					: pullRequest.draft
 						? "git-pull-request-draft"
 						: "git-pull-request",
-			!activity && !current && pullRequest.reviewRequested
-				? new vscode.ThemeColor("notificationsWarningIcon.foreground")
-				: undefined,
+			!activity && review?.overdue
+				? new vscode.ThemeColor("errorForeground")
+				: !activity && !current && pullRequest.reviewRequested
+					? new vscode.ThemeColor(
+							"notificationsWarningIcon.foreground",
+						)
+					: undefined,
 		);
 		if (!activity)
 			this.command = {
@@ -190,7 +211,16 @@ export class PullRequestItem extends vscode.TreeItem {
 				title: "Open PR in Worktree",
 				arguments: [this],
 			};
-		this.tooltip = `${pullRequest.title}\n${pullRequest.headBranch}\nBy ${pullRequest.author}${existing ? `\nWorktree: ${existing.path}` : ""}${pullRequest.reviewRequested ? "\nYour review requested (directly or through a team)" : ""}`;
+		const time = (instant: number) =>
+			new Date(instant).toLocaleString(undefined, {
+				timeZone: clock?.timeZone,
+				weekday: "short",
+				month: "short",
+				day: "numeric",
+				hour: "2-digit",
+				minute: "2-digit",
+			});
+		this.tooltip = `#${pullRequest.number} ${pullRequest.title}\n${pullRequest.headBranch}\nBy ${pullRequest.author}${existing ? `\nWorktree: ${existing.path}` : ""}${pullRequest.reviewRequested ? "\nYour review requested (directly or through a team)" : ""}${review ? `\nReview time started: ${time(Date.parse(pullRequest.reviewClockStart!))}\nRespond by: ${time(review.due)} (${clock!.timeZone})` : ""}`;
 	}
 }
 
@@ -265,6 +295,7 @@ export class PullRequestsView implements vscode.TreeDataProvider<
 	loading = false;
 	error?: string;
 	reviewWarning?: string;
+	reviewClock?: ReviewClock;
 	getTreeItem(item: PullRequestItem | InfoItem): vscode.TreeItem {
 		return item;
 	}
@@ -305,7 +336,12 @@ export class PullRequestsView implements vscode.TreeDataProvider<
 									current && matchesPullRequest(current, a),
 								),
 							) ||
-						Number(b.reviewRequested) - Number(a.reviewRequested),
+						Number(b.reviewRequested) - Number(a.reviewRequested) ||
+						// Earliest review clock first; PRs without one last.
+						(Date.parse(a.reviewClockStart ?? "") || Infinity) -
+							(Date.parse(b.reviewClockStart ?? "") ||
+								Infinity) ||
+						0,
 				)
 				.map((item) => {
 					const existing = this.worktrees.find((worktree) =>
@@ -320,11 +356,115 @@ export class PullRequestsView implements vscode.TreeDataProvider<
 						this.worktrees,
 						activity,
 						this.currentPath,
+						this.reviewClock,
 					);
 				}),
 		);
 		if (!rows.length) rows.push(new InfoItem("No open pull requests"));
 		return rows;
+	}
+	refresh(): void {
+		this.emitter.fire();
+	}
+	dispose(): void {
+		this.emitter.dispose();
+	}
+}
+
+export function repositoryDescription(
+	repository: Repository,
+	current: boolean,
+): string {
+	const target = repository.target;
+	return [
+		current ? "Current" : undefined,
+		repository.error
+			? "Unavailable"
+			: target &&
+				(target.branch ?? `detached ${target.head.slice(0, 8)}`),
+		repository.location,
+	]
+		.filter(Boolean)
+		.join(" · ");
+}
+
+export class RepositoryItem extends vscode.TreeItem {
+	constructor(
+		readonly repository: Repository,
+		currentPath?: string,
+		activity?: string,
+	) {
+		super(repository.name);
+		this.id = repository.path;
+		const current = repository.path === currentPath;
+		this.description = [
+			activity,
+			repositoryDescription(repository, current),
+		]
+			.filter(Boolean)
+			.join(" · ");
+		this.contextValue = activity
+			? "repository-busy"
+			: [
+					"repository",
+					repository.target && !repository.target.main
+						? "worktree"
+						: "",
+				]
+					.filter(Boolean)
+					.join("-");
+		this.iconPath = new vscode.ThemeIcon(
+			activity ? "loading~spin" : current ? "check" : "repo",
+			repository.error
+				? new vscode.ThemeColor("errorForeground")
+				: undefined,
+		);
+		if (!activity)
+			this.command = {
+				command: "worky.openRepository",
+				title: "Open Repository",
+				arguments: [this],
+			};
+		this.tooltip = [
+			repository.path,
+			repository.error ??
+				(repository.target &&
+					`Opens ${repository.target.main ? "the main checkout" : `last used worktree ${repository.target.path}`}`),
+		]
+			.filter(Boolean)
+			.join("\n\n");
+	}
+}
+
+export class RepositoriesView implements vscode.TreeDataProvider<
+	RepositoryItem | InfoItem
+> {
+	private readonly emitter = new vscode.EventEmitter<void>();
+	readonly onDidChangeTreeData = this.emitter.event;
+	items?: Repository[];
+	readonly activity = new Map<string, string>();
+	currentPath?: string;
+	getTreeItem(item: RepositoryItem | InfoItem): vscode.TreeItem {
+		return item;
+	}
+	getChildren(): (RepositoryItem | InfoItem)[] {
+		if (!this.items) return [new LoadingItem("Loading repositories…")];
+		if (!this.items.length)
+			return [
+				new InfoItem(
+					"No Git repositories found",
+					"worky.settings",
+					"Change worky.repositoryDirectories or worky.hiddenRepositories.",
+				),
+			];
+		return this.items.map(
+			(item) =>
+				new RepositoryItem(
+					item,
+					this.currentPath,
+					this.activity.get(item.path),
+				),
+		);
 	}
 	refresh(): void {
 		this.emitter.fire();

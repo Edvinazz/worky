@@ -434,7 +434,7 @@ test("rolls back a duplicate and branch if state persistence fails, retaining th
 	await assert.rejects(
 		git(f.repository, ["show-ref", "--verify", "refs/heads/failed-copy"]),
 	);
-	assert.equal((await f.service.list(false)).length, 1);
+	assert.equal((await f.service.list()).length, 1);
 	assert.equal(await git(f.repository, ["status", "--porcelain"]), before);
 	assert.equal(
 		await fs.readFile(path.join(f.repository, "tracked.txt"), "utf8"),
@@ -513,7 +513,7 @@ test("cleans up a claimed branch when Git cannot register the worktree", async (
 			"refs/heads/registration-failure",
 		]),
 	);
-	assert.equal((await f.service.list(false)).length, 1);
+	assert.equal((await f.service.list()).length, 1);
 	assert.equal(await git(f.repository, ["status", "--porcelain"]), "");
 });
 

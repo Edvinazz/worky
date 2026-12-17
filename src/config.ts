@@ -12,6 +12,26 @@ export interface ProjectConfig {
 	pullRequests?: { enabled?: boolean };
 	setup: SetupCommand[];
 	teardown?: SetupCommand[];
+	issuePatterns?: string[];
+	reviewTimeHours?: number;
+}
+
+function issueRegExp(pattern: string): RegExp {
+	// A key must stand alone: ABC-12 in "xABC-12" or "ABC-123" is not a match.
+	return new RegExp(`(?<![A-Za-z0-9])(?:${pattern})(?![A-Za-z0-9])`, "i");
+}
+
+/** The earliest issue key in the text, in upper case, for use as a branch name. */
+export function findIssueKey(
+	text: string,
+	patterns: string[],
+): string | undefined {
+	let found: RegExpExecArray | undefined;
+	for (const pattern of patterns) {
+		const match = issueRegExp(pattern).exec(text);
+		if (match?.[0] && (!found || match.index < found.index)) found = match;
+	}
+	return found?.[0].toUpperCase();
 }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -35,6 +55,8 @@ export function parseConfig(value: unknown): ProjectConfig {
 				"pullRequests",
 				"setup",
 				"teardown",
+				"issuePatterns",
+				"reviewTimeHours",
 			].includes(key)
 		)
 			throw new Error(`Unknown worky.json field: ${key}.`);
@@ -60,6 +82,33 @@ export function parseConfig(value: unknown): ProjectConfig {
 		config.setup = parseCommands(value.setup, "setup");
 	if (value.teardown !== undefined)
 		config.teardown = parseCommands(value.teardown, "teardown");
+	if (value.issuePatterns !== undefined) {
+		if (!Array.isArray(value.issuePatterns))
+			throw new Error("issuePatterns must be an array of strings.");
+		config.issuePatterns = value.issuePatterns.map((pattern, index) => {
+			const label = `issuePatterns[${index}]`;
+			string(pattern, label);
+			try {
+				issueRegExp(pattern);
+			} catch {
+				throw new Error(`${label} is not a valid regular expression.`);
+			}
+			return pattern;
+		});
+	}
+	if (value.reviewTimeHours !== undefined) {
+		const hours = value.reviewTimeHours;
+		if (
+			typeof hours !== "number" ||
+			!Number.isFinite(hours) ||
+			hours <= 0 ||
+			hours > 1000
+		)
+			throw new Error(
+				"reviewTimeHours must be a positive number of working hours.",
+			);
+		config.reviewTimeHours = hours;
+	}
 	return config;
 }
 

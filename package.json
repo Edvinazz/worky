@@ -2,7 +2,7 @@
 	"name": "worky",
 	"displayName": "Worky",
 	"description": "Git worktrees, GitHub pull requests, and repository-defined setup terminals.",
-	"version": "0.1.5",
+	"version": "0.1.7",
 	"publisher": "Luksys3",
 	"license": "UNLICENSED",
 	"private": true,
@@ -37,7 +37,7 @@
 				{
 					"id": "worky",
 					"title": "Worky",
-					"icon": "media/worky.svg"
+					"icon": "media/worky-w.svg"
 				}
 			]
 		},
@@ -55,6 +55,11 @@
 				{
 					"id": "worky.citations",
 					"name": "Citations",
+					"visibility": "collapsed"
+				},
+				{
+					"id": "worky.repositories",
+					"name": "Repositories",
 					"visibility": "collapsed"
 				}
 			]
@@ -160,6 +165,12 @@
 				"enablement": "worky.hasCurrentWorktree && !worky.currentWorktreeBusy"
 			},
 			{
+				"command": "worky.newT3Task",
+				"title": "New T3 Task",
+				"category": "Worky",
+				"icon": "$(rocket)"
+			},
+			{
 				"command": "worky.newT3Thread",
 				"title": "New T3 Thread",
 				"category": "Worky",
@@ -251,6 +262,42 @@
 				"category": "Worky",
 				"icon": "$(comment-discussion)",
 				"enablement": "worky.hasCurrentWorktree && !worky.cite.canRetry"
+			},
+			{
+				"command": "worky.switchRepository",
+				"title": "Switch Repository\u2026",
+				"category": "Worky",
+				"icon": "$(search)"
+			},
+			{
+				"command": "worky.openRepository",
+				"title": "Open Repository",
+				"category": "Worky",
+				"icon": "$(go-to-file)"
+			},
+			{
+				"command": "worky.openRepositoryNewWindow",
+				"title": "Open in New Window",
+				"category": "Worky",
+				"icon": "$(empty-window)"
+			},
+			{
+				"command": "worky.openRepositoryCurrentWindow",
+				"title": "Open in Current Window",
+				"category": "Worky",
+				"icon": "$(go-to-file)"
+			},
+			{
+				"command": "worky.openRepositoryMain",
+				"title": "Open Main Checkout",
+				"category": "Worky",
+				"icon": "$(repo)"
+			},
+			{
+				"command": "worky.hideRepository",
+				"title": "Hide Repository",
+				"category": "Worky",
+				"icon": "$(eye-closed)"
 			}
 		],
 		"menus": {
@@ -259,6 +306,11 @@
 					"command": "worky.goTo",
 					"when": "view == worky.worktrees || view == worky.pullRequests",
 					"group": "navigation@0"
+				},
+				{
+					"command": "worky.newT3Task",
+					"when": "view == worky.worktrees",
+					"group": "navigation@3"
 				},
 				{
 					"command": "worky.create",
@@ -309,6 +361,21 @@
 					"command": "worky.clearCitations",
 					"when": "view == worky.citations",
 					"group": "navigation@3"
+				},
+				{
+					"command": "worky.switchRepository",
+					"when": "view == worky.repositories",
+					"group": "navigation@0"
+				},
+				{
+					"command": "worky.refresh",
+					"when": "view == worky.repositories",
+					"group": "navigation@5"
+				},
+				{
+					"command": "worky.settings",
+					"when": "view == worky.repositories",
+					"group": "settings@1"
 				}
 			],
 			"view/item/context": [
@@ -391,6 +458,36 @@
 					"command": "worky.removeCitation",
 					"when": "view == worky.citations && viewItem == citation",
 					"group": "inline@2"
+				},
+				{
+					"command": "worky.openRepositoryNewWindow",
+					"when": "view == worky.repositories && viewItem =~ /^repository(-|$)/ && viewItem != repository-busy && !config.worky.openInNewWindow",
+					"group": "inline@1"
+				},
+				{
+					"command": "worky.openRepositoryCurrentWindow",
+					"when": "view == worky.repositories && viewItem =~ /^repository(-|$)/ && viewItem != repository-busy && config.worky.openInNewWindow",
+					"group": "inline@1"
+				},
+				{
+					"command": "worky.openRepositoryNewWindow",
+					"when": "view == worky.repositories && viewItem =~ /^repository(-|$)/ && viewItem != repository-busy && !config.worky.openInNewWindow",
+					"group": "open@1"
+				},
+				{
+					"command": "worky.openRepositoryCurrentWindow",
+					"when": "view == worky.repositories && viewItem =~ /^repository(-|$)/ && viewItem != repository-busy && config.worky.openInNewWindow",
+					"group": "open@1"
+				},
+				{
+					"command": "worky.openRepositoryMain",
+					"when": "view == worky.repositories && viewItem == repository-worktree",
+					"group": "open@2"
+				},
+				{
+					"command": "worky.hideRepository",
+					"when": "view == worky.repositories && viewItem =~ /^repository(-|$)/ && viewItem != repository-busy",
+					"group": "repository@1"
 				}
 			],
 			"commandPalette": [
@@ -469,6 +566,26 @@
 				{
 					"command": "worky.removeCitation",
 					"when": "false"
+				},
+				{
+					"command": "worky.openRepository",
+					"when": "false"
+				},
+				{
+					"command": "worky.openRepositoryNewWindow",
+					"when": "false"
+				},
+				{
+					"command": "worky.openRepositoryCurrentWindow",
+					"when": "false"
+				},
+				{
+					"command": "worky.openRepositoryMain",
+					"when": "false"
+				},
+				{
+					"command": "worky.hideRepository",
+					"when": "false"
 				}
 			],
 			"editor/context": [
@@ -494,6 +611,26 @@
 					"scope": "machine",
 					"description": "Directory for new worktrees. Empty uses ~/worktrees/<repository name>."
 				},
+				"worky.repositoryDirectories": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"default": [
+						"~"
+					],
+					"scope": "machine",
+					"description": "Directories whose direct subdirectories with a .git directory appear in the Repositories view and Switch Repository picker. Dot-directories, worktrees, and submodules are skipped."
+				},
+				"worky.hiddenRepositories": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"default": [],
+					"scope": "machine",
+					"description": "Repository names or paths to leave out of the Repositories view and Switch Repository picker."
+				},
 				"worky.baseBranch": {
 					"type": "string",
 					"default": "",
@@ -512,6 +649,48 @@
 					"scope": "machine",
 					"description": "Optional Bash executable override for setup terminals. Empty uses the VS Code terminal profile, running setup commands in a Bash child. Bash must be installed."
 				},
+				"worky.reviews.timeZone": {
+					"type": "string",
+					"default": "",
+					"markdownDescription": "Your time zone for review time, such as `Europe/Vilnius` or `Europe/Amsterdam`. Set it in your user settings on the computer you work from: remote machines often run in UTC. Empty uses the time zone of the machine running Worky."
+				},
+				"worky.reviews.workingHours": {
+					"type": "object",
+					"default": {
+						"monday": "09:00-17:00",
+						"tuesday": "09:00-17:00",
+						"wednesday": "09:00-17:00",
+						"thursday": "09:00-17:00",
+						"friday": "09:00-17:00",
+						"saturday": "",
+						"sunday": ""
+					},
+					"additionalProperties": false,
+					"properties": {
+						"monday": {
+							"type": "string"
+						},
+						"tuesday": {
+							"type": "string"
+						},
+						"wednesday": {
+							"type": "string"
+						},
+						"thursday": {
+							"type": "string"
+						},
+						"friday": {
+							"type": "string"
+						},
+						"saturday": {
+							"type": "string"
+						},
+						"sunday": {
+							"type": "string"
+						}
+					},
+					"markdownDescription": "Your working hours each weekday, in `worky.reviews.timeZone`. A repository's `reviewTimeHours` only counts this time. Separate ranges with commas, such as `09:00-12:00, 13:00-17:00`; leave a day empty for a day off."
+				},
 				"worky.t3.serverUrl": {
 					"type": "string",
 					"default": "http://127.0.0.1:3773",
@@ -528,7 +707,7 @@
 					"type": "string",
 					"default": "",
 					"scope": "machine",
-					"description": "Optional absolute path to the remote t3 executable. Empty uses the installed runtime matching the running server version."
+					"description": "Optional absolute path to the t3 executable. Empty uses the runtime matching the running server version, or else the t3 command the T3 Code desktop app installs in the data directory."
 				},
 				"worky.openInNewWindow": {
 					"type": "boolean",
@@ -551,9 +730,24 @@
 				"when": "isMac || isLinux"
 			},
 			{
+				"command": "worky.switchRepository",
+				"key": "ctrl+shift+q",
+				"when": "isMac || isLinux"
+			},
+			{
 				"command": "worky.openCurrentInT3",
 				"key": "ctrl+shift+t",
 				"when": "(isMac || isLinux) && worky.hasCurrentWorktree && !worky.currentWorktreeBusy"
+			},
+			{
+				"command": "worky.newCurrentT3Thread",
+				"key": "ctrl+shift+y",
+				"when": "(isMac || isLinux) && worky.hasCurrentWorktree && !worky.currentWorktreeBusy"
+			},
+			{
+				"command": "worky.newT3Task",
+				"key": "ctrl+shift+n",
+				"when": "isMac || isLinux"
 			},
 			{
 				"command": "worky.cite",
@@ -576,7 +770,7 @@
 		"test": "tsx --test test/*.test.ts",
 		"test:integration": "node test/run-integration.mjs",
 		"vscode:prepublish": "pnpm typecheck && pnpm build",
-		"package": "vsce package --no-dependencies --allow-missing-repository --out worky-0.1.5.vsix"
+		"package": "vsce package --no-dependencies --allow-missing-repository --out worky-0.1.7.vsix"
 	},
 	"packageManager": "pnpm@11.4.0",
 	"devDependencies": {
